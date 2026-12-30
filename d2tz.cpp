@@ -6,6 +6,7 @@
 // Kazdy modul dziala jak wczesniej, we wlasnej przestrzeni nazw i wlasnym watku.
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <wchar.h>
@@ -22,6 +23,153 @@ static void Log(const char* fmt, ...) {
     fputc('\n', g_log); fflush(g_log);
     LeaveCriticalSection(&g_logcs);
 }
+
+
+// ---- klawisz wlaczajacy / wylaczajacy Terror Zone w grze ----
+// qol.dll ma zmienna 'terrorzone' (z qol.ini, 1/0). Klawisz ja przelacza w locie; stan mozna zapamietac w d2tz.ini.
+// Wylaczone: qol nie wybiera i nie oglasza stref, nie daje bonusow dla nowo tworzonych obszarow; baner i fioletowe waypointy tez znikaja.
+// Obszar, w ktorym juz stoisz, zostaje taki jaki jest (bonusy dostaja tylko obszary tworzone pozniej, tak jak w qol.dll).
+namespace menu { void Refresh(bool touchControl); }
+namespace tzk {
+static const DWORD Q_CHECK  = 0x6426, Q_BONUS = 0x58018;
+static const DWORD Q_ENABLE = 0x580D8;       // int: 1 = Terror Zone wlaczone (klucz terrorzone w qol.ini)
+static const DWORD OFF_INGAME = 0xF79E0;
+static volatile LONG g_want = 1;             // zadany stan
+static volatile LONG g_pending;              // 1/2 = wypisz na czacie 'wlaczone' / 'wylaczone' (z watku gry)
+static volatile LONG g_ready;
+static BYTE* g_q;
+
+static volatile int* Flag() { return g_ready ? (volatile int*)(g_q + Q_ENABLE) : 0; }
+static bool On() {
+    __try { volatile int* f = Flag(); return f ? (*f != 0) : true; } __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
+}
+static int ParseKey(const char* t) {
+    if (!t || !*t) return 0;
+    if ((t[0] == 'F' || t[0] == 'f') && t[1] >= '1' && t[1] <= '9') { int n = atoi(t + 1); if (n >= 1 && n <= 24) return VK_F1 + n - 1; }
+    if (t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) return (int)strtol(t, 0, 16);
+    if (t[0] >= '0' && t[0] <= '9') return atoi(t);
+    if (!t[1]) { char c = t[0]; if (c >= 'a' && c <= 'z') c -= 32; return c; }     // pojedyncza litera/cyfra
+    return 0;
+}
+static int g_remember = 1;
+static void InitWant() {                      // wolane z DllMain, zanim ruszy jakikolwiek watek
+    g_remember = GetPrivateProfileIntA("hotkey", "remember", 1, g_ini);
+    int startOn = GetPrivateProfileIntA("hotkey", "enabled", 1, g_ini);
+    g_want = g_remember ? (startOn != 0) : 1;
+}
+static void SaveWant() {
+    if (!g_remember) return;
+    char v[4]; wsprintfA(v, "%d", (int)g_want);
+    WritePrivateProfileStringA("hotkey", "enabled", v, g_ini);
+}
+static DWORD WINAPI Worker(LPVOID) {
+    char kb[32]; GetPrivateProfileStringA("hotkey", "key", "F9", kb, sizeof(kb), g_ini);
+    int vk = ParseKey(kb);
+    int remember = g_remember;
+    Log("[hotkey] key=%s (vk=0x%X) remember=%d start=%s", kb, vk, remember, g_want ? "ON" : "OFF");
+    HMODULE client = 0, qol = 0;
+    for (int i = 0; i < 1200 && !(client = GetModuleHandleA("D2Client.dll")); i++) Sleep(100);
+    for (int i = 0; i < 1200 && !(qol = GetModuleHandleA("qol.dll")); i++) Sleep(100);
+    if (!client || !qol) { Log("[hotkey] brak modulu: client=%p qol=%p", client, qol); return 0; }
+    BYTE* q = (BYTE*)qol;
+    bool ok = false;
+    __try { ok = q[Q_CHECK] == 0x8B && q[Q_CHECK + 1] == 0x35 && *(DWORD*)(q + Q_CHECK + 2) == (DWORD)(q + Q_BONUS); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
+    g_q = q; g_ready = 1;
+    Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
+    bool wasDown = false;
+    for (;;) {
+        Sleep(40);
+        __try {
+            volatile int* f = (volatile int*)(q + Q_ENABLE);
+            if (*f != (int)g_want) { *f = (int)g_want; }                      // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
+            bool inGame = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1;
+            bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (down && !wasDown && inGame) {
+                HWND fg = GetForegroundWindow(); DWORD pid = 0; if (fg) GetWindowThreadProcessId(fg, &pid);
+                if (pid == GetCurrentProcessId()) {
+                    g_want = g_want ? 0 : 1;
+                    *f = (int)g_want;
+                    g_pending = g_want ? 1 : 2;
+                    Log("[hotkey] Terror Zone %s", g_want ? "ON" : "OFF");
+                    SaveWant();
+                    menu::Refresh(false);      // w grze uchwyt kontrolki z menu juz nie istnieje: tylko tekst w pamieci
+                }
+            }
+            wasDown = down;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    }
+}
+} // namespace tzk
+
+// ---- przycisk "Convert to Expansion" w menu postaci = przelacznik Terror Zone ----
+// D2Launch.dll 1.13d: przycisk to deskryptor VA 0x6FA62E38 (x=233, y=528, 168x60), callback VA 0x6FA558C0, uchwyt kontrolki w zmiennej VA 0x6FA656B8,
+// napis z D2Lang (id 0x58CA / 0x58CC). Podmieniamy callback na nasz i tekst napisu w pamieci (w pliku nic nie zmieniamy).
+// Kazda niezgodnosc wersji = nic nie robimy.
+namespace menu {
+static const DWORD D2L_BASE = 0x6FA40000;
+static const DWORD RVA_DESC = 0x6FA62E38 - D2L_BASE, RVA_CB = 0x6FA558C0 - D2L_BASE, RVA_CTRL = 0x6FA656B8 - D2L_BASE;
+static BYTE* g_base;
+static wchar_t* g_lab[2]; static int g_nlab;
+typedef void (__fastcall *SetTextFn)(void*, const wchar_t*);
+static SetTextFn g_setText;
+static volatile LONG g_ok;
+
+static void WriteLabel(wchar_t* dst, const wchar_t* src) {
+    DWORD op;
+    if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
+}
+void Refresh(bool touchControl) {
+    if (!g_ok) return;
+    const wchar_t* t = tzk::g_want ? L"Terror Zone: ON" : L"Terror Zone: OFF";
+    __try {
+        for (int i = 0; i < g_nlab; i++) WriteLabel(g_lab[i], t);
+        void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
+        if (touchControl && ctrl && g_setText) g_setText(ctrl, g_lab[0]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu"); }
+}
+static int __stdcall OnClick(int) {
+    tzk::g_want = tzk::g_want ? 0 : 1;
+    tzk::SaveWant();
+    Log("[menu] klik: Terror Zone %s", tzk::g_want ? "ON" : "OFF");
+    Refresh(true);
+    return 1;
+}
+static DWORD WINAPI Worker(LPVOID) {
+    HMODULE l = 0, lang = 0, win = 0;
+    for (int i = 0; i < 6000 && !(l = GetModuleHandleA("D2Launch.dll")); i++) Sleep(10);
+    if (!l) { Log("[menu] brak D2Launch.dll"); return 0; }
+    for (int i = 0; i < 3000 && !(lang = GetModuleHandleA("D2Lang.dll")); i++) Sleep(10);
+    for (int i = 0; i < 3000 && !(win = GetModuleHandleA("D2Win.dll")); i++) Sleep(10);
+    if (!lang || !win) { Log("[menu] brak D2Lang/D2Win"); return 0; }
+    BYTE* b = (BYTE*)l;
+    DWORD* d = (DWORD*)(b + RVA_DESC);
+    bool ok = false;
+    __try { ok = d[0] == 6 && d[1] == 0xE9 && d[2] == 0x210 && d[3] == 0xA8 && d[4] == 0x3C && d[8] == (DWORD)(b + RVA_CB); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) { Log("[menu] D2Launch.dll to nie ta wersja (deskryptor przycisku sie nie zgadza) - nic nie robie"); return 0; }
+    typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
+    GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
+    g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
+    if (!getStr) { Log("[menu] brak D2Lang#10004"); return 0; }
+    static const DWORD ids[2] = { 0x58CA, 0x58CC };
+    for (int i = 0; i < 2; i++) {
+        wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
+        Log("[menu] napis id 0x%X: \"%ls\"", ids[i], p ? p : L"(brak)");
+        if (p && !_wcsicmp(p, L"Convert to Expansion") && g_nlab < 2) g_lab[g_nlab++] = p;
+    }
+    if (!g_nlab) { Log("[menu] nie znaleziono napisu 'Convert to Expansion' - zostawiam przycisk bez zmian"); return 0; }
+    g_base = b; g_ok = 1;
+    Refresh(false);                                    // napis zgodny ze stanem z ini (przed zbudowaniem ekranu postaci)
+    DWORD op;
+    if (!VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { Log("[menu] VirtualProtect nie powiodl sie"); return 0; }
+    d[8] = (DWORD)(ULONG_PTR)&OnClick;
+    VirtualProtect(&d[8], 4, op, &op);
+    Log("[menu] przycisk 'Convert to Expansion' przelacza teraz Terror Zone (stan startowy: %s)", tzk::g_want ? "ON" : "OFF");
+    return 0;
+}
+} // namespace menu
 
 namespace lvl {
 static const DWORD OFF_GETPLAYER = 0x613C0;  // D2Client: UnitAny* __stdcall GetPlayer(void)
@@ -253,6 +401,11 @@ static void Draw() {
         if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; g_fresh = true; }
         g_lastCall = now;
         if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; g_fresh = true; return; }
+        if (tzk::g_pending) {                                    // klawisz przelaczyl Terror Zone: komunikat z watku gry
+            LONG p = tzk::g_pending; tzk::g_pending = 0;
+            Chat(p == 1 ? L"Terror Zone: ON" : L"Terror Zone: OFF", L"", L"");
+        }
+        if (!tzk::On()) { g_prevAnn = false; g_show = false; return; }   // wylaczone klawiszem: zadnych napisow
         int zone  = *(int*)(g_qol + Q_ZONE);
         int count = *(int*)(g_qol + Q_AREAS);
         DWORD sLo = *(DWORD*)(g_qol + Q_START),     sHi = *(DWORD*)(g_qol + Q_START + 4);
@@ -521,6 +674,7 @@ static void Rebuild(int zone) {
 
 static bool Active() {
     if (*(DWORD*)(g_client + OFF_INGAME) != 1) return false;
+    if (!tzk::On()) { g_cacheZone = -2; g_nn = 0; return false; }     // wylaczone klawiszem
     int zone = *(int*)(g_qol + Q_ZONE), count = *(int*)(g_qol + Q_AREAS);
     DWORD sLo = *(DWORD*)(g_qol + Q_START), sHi = *(DWORD*)(g_qol + Q_START + 4);
     DWORD aLo = *(DWORD*)(g_qol + Q_ANNOUNCED), aHi = *(DWORD*)(g_qol + Q_ANNOUNCED + 4);
@@ -631,6 +785,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
         CreateThread(0, 0, lvl::Worker, 0, 0, 0);
         CreateThread(0, 0, bn::Worker, 0, 0, 0);
         CreateThread(0, 0, wp::Worker, 0, 0, 0);
+        tzk::InitWant();
+        CreateThread(0, 0, tzk::Worker, 0, 0, 0);
+        CreateThread(0, 0, menu::Worker, 0, 0, 0);
     }
     return TRUE;
 }
