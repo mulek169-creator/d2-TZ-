@@ -32,6 +32,7 @@ static void Log(const char* fmt, ...) {
 namespace menu { void Refresh(bool touchControl); }
 namespace tzk {
 static const DWORD Q_CHECK  = 0x6426, Q_BONUS = 0x58018;
+static const DWORD Q_BAAL_REQ = 0x58034, Q_BAAL_VAL = 0x58040, Q_BAAL_KEY = 0x59368;   // qol.dll: hell_baal_required, wynik quest Baal/Hell, dla ktorego gracza
 static const DWORD Q_ENABLE = 0x580D8;       // int: 1 = Terror Zone wlaczone (klucz terrorzone w qol.ini)
 static const DWORD OFF_INGAME = 0xF79E0;
 static volatile LONG g_want = 1;             // zadany stan
@@ -63,7 +64,7 @@ static void SaveWant() {
     WritePrivateProfileStringA("hotkey", "enabled", v, g_ini);
 }
 static DWORD WINAPI Worker(LPVOID) {
-    char kb[32]; GetPrivateProfileStringA("hotkey", "key", "F9", kb, sizeof(kb), g_ini);
+    char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
     int vk = ParseKey(kb);
     int remember = g_remember;
     Log("[hotkey] key=%s (vk=0x%X) remember=%d start=%s", kb, vk, remember, g_want ? "ON" : "OFF");
@@ -78,20 +79,30 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
     g_q = q; g_ready = 1;
     Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
-    bool wasDown = false;
+    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0;
     for (;;) {
         Sleep(40);
         __try {
             volatile int* f = (volatile int*)(q + Q_ENABLE);
-            if (*f != (int)g_want) { *f = (int)g_want; }                      // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
             bool inGame = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1;
+            // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu. Odpowiedz bierzemy z qol.dll: jego kod swiecenia (glow) liczy
+            // 'quest Baala w Hellu wykonany' i trzyma wynik w pamieci (Q_BAAL_VAL, dla gracza Q_BAAL_KEY). Wymaga [glow] enabled=1 w qol.ini.
+            if (inGame && !wasIn) {                                           // nowa gra: wymus swieze przeliczenie dla tej postaci
+                *(volatile int*)(q + Q_BAAL_REQ) = 1;
+                *(volatile DWORD*)(q + Q_BAAL_KEY) = 0; *(volatile int*)(q + Q_BAAL_VAL) = 0;
+                baalSince = GetTickCount(); baalLogged = 0;
+            }
+            wasIn = inGame;
+            bool baalOk = !inGame || (*(volatile DWORD*)(q + Q_BAAL_KEY) != 0 && *(volatile int*)(q + Q_BAAL_VAL) != 0);
+            int eff = (g_want && baalOk) ? 1 : 0;
+            if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, baalOk ? "tak" : "nie", eff ? "ON" : "OFF"); lastEff = eff; }
+            if (inGame && !baalOk && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez wyniku 'Baal w Hellu' - jesli postac go zabila, sprawdz [glow] enabled=1 w qol.ini"); }
+            if (*f != eff) { *f = eff; }                                       // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
             bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
             if (down && !wasDown && inGame) {
                 HWND fg = GetForegroundWindow(); DWORD pid = 0; if (fg) GetWindowThreadProcessId(fg, &pid);
                 if (pid == GetCurrentProcessId()) {
                     g_want = g_want ? 0 : 1;
-                    *f = (int)g_want;
-                    g_pending = g_want ? 1 : 2;
                     Log("[hotkey] Terror Zone %s", g_want ? "ON" : "OFF");
                     SaveWant();
                     menu::Refresh(false);      // w grze uchwyt kontrolki z menu juz nie istnieje: tylko tekst w pamieci
@@ -116,17 +127,20 @@ typedef void (__fastcall *SetTextFn)(void*, const wchar_t*);
 static SetTextFn g_setText;
 static volatile LONG g_ok;
 
+static wchar_t g_txt[40];                      // wlasny bufor tekstu przycisku (dla SetText po kliknieciu)
 static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
 void Refresh(bool touchControl) {
     if (!g_ok) return;
-    const wchar_t* t = tzk::g_want ? L"Terror Zone: ON" : L"Terror Zone: OFF";
+    // \xFF c ; = fioletowy kolor D2. Teksty musza zmiescic sie w 20 znakach oryginalu (zapis w tablicy napisow).
+    const wchar_t* t = tzk::g_want ? L"\x00FF" L"c;Terror Zone: ON" : L"Terror Zone: OFF";
     __try {
+        wcscpy(g_txt, t);
         for (int i = 0; i < g_nlab; i++) WriteLabel(g_lab[i], t);
         void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
-        if (touchControl && ctrl && g_setText) g_setText(ctrl, g_lab[0]);
+        if (touchControl && ctrl && g_setText) g_setText(ctrl, g_txt);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu"); }
 }
 static int __stdcall OnClick(int) {
@@ -149,24 +163,32 @@ static DWORD WINAPI Worker(LPVOID) {
     __try { ok = d[0] == 6 && d[1] == 0xE9 && d[2] == 0x210 && d[3] == 0xA8 && d[4] == 0x3C && d[8] == (DWORD)(b + RVA_CB); }
     __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     if (!ok) { Log("[menu] D2Launch.dll to nie ta wersja (deskryptor przycisku sie nie zgadza) - nic nie robie"); return 0; }
-    typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
-    GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
     g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
-    if (!getStr) { Log("[menu] brak D2Lang#10004"); return 0; }
-    static const DWORD ids[2] = { 0x58CA, 0x58CC };
-    for (int i = 0; i < 2; i++) {
-        wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
-        Log("[menu] napis id 0x%X: \"%ls\"", ids[i], p ? p : L"(brak)");
-        if (p && !_wcsicmp(p, L"Convert to Expansion") && g_nlab < 2) g_lab[g_nlab++] = p;
-    }
-    if (!g_nlab) { Log("[menu] nie znaleziono napisu 'Convert to Expansion' - zostawiam przycisk bez zmian"); return 0; }
-    g_base = b; g_ok = 1;
-    Refresh(false);                                    // napis zgodny ze stanem z ini (przed zbudowaniem ekranu postaci)
+    // 1) od razu podmieniamy kliknieciem przycisku (ekran postaci powstaje dopiero po tym, jak gra dojdzie do menu)
     DWORD op;
     if (!VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { Log("[menu] VirtualProtect nie powiodl sie"); return 0; }
     d[8] = (DWORD)(ULONG_PTR)&OnClick;
     VirtualProtect(&d[8], 4, op, &op);
+    g_base = b; g_ok = 1;
     Log("[menu] przycisk 'Convert to Expansion' przelacza teraz Terror Zone (stan startowy: %s)", tzk::g_want ? "ON" : "OFF");
+    // 2) napis: tablica napisow D2Lang laduje sie dopiero po starcie, wiec czekamy az 'Convert to Expansion' sie pojawi
+    typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
+    GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
+    if (!getStr) { Log("[menu] brak D2Lang#10004 - napis zostaje, kliknieciem i tak mozna przelaczac"); return 0; }
+    static const DWORD ids[2] = { 0x58CA, 0x58CC };
+    for (int t = 0; t < 1200 && !g_nlab; t++) {                      // do 60 s
+        for (int i = 0; i < 2; i++) {
+            wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
+            if (p && !_wcsicmp(p, L"Convert to Expansion") && g_nlab < 2) g_lab[g_nlab++] = p;
+        }
+        if (!g_nlab && (t == 100 || t == 600)) {                      // diagnostyka: co zwraca D2Lang dla tych id
+            for (int i = 0; i < 2; i++) { wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; } Log("[menu] (po %d s) napis id 0x%X: \"%ls\"", t / 20, ids[i], p ? p : L"(brak)"); }
+        }
+        if (!g_nlab) Sleep(50);
+    }
+    if (!g_nlab) { Log("[menu] nie znaleziono napisu 'Convert to Expansion' po 60 s - napis bez zmian, klikniecie dziala"); return 0; }
+    Log("[menu] napis znaleziony (%d), ustawiam wedlug stanu", g_nlab);
+    Refresh(false);
     return 0;
 }
 } // namespace menu
