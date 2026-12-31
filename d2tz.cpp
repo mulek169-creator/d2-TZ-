@@ -135,8 +135,10 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
 void Refresh(bool touchControl) {
     if (!g_ok || !g_l1 || !g_l2) return;
     // \xFF c ; = fioletowy kolor D2 (ON). Teksty musza zmiescic sie w miejscu oryginalow ("CONVERT TO" = 10, "EXPANSION" = 9 znakow).
-    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR";      // 1. linia (max 10 znakow): fioletowa gdy ON, czarna gdy OFF
-    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE";        // 2. linia (max 9 znakow)
+    // WAZNE: oba stany musza miec TA SAMA dlugosc (9 i 7 znakow). Kontrolka kopiuje napis do bufora o dlugosci z chwili tworzenia ekranu;
+    // dluzszy tekst po kliknieciu przepelnialby go i wywalal gre. Czarny napis ma dlatego niewidoczne spacje na koncu.
+    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR   ";     // 1. linia (limit 10 znakow w tablicy napisow)
+    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE   ";       // 2. linia (limit 9 znakow)
     __try {
         WriteLabel(g_l1, t1); WriteLabel(g_l2, t2);
         void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
