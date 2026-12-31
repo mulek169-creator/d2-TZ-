@@ -122,25 +122,28 @@ namespace menu {
 static const DWORD D2L_BASE = 0x6FA40000;
 static const DWORD RVA_DESC = 0x6FA62E38 - D2L_BASE, RVA_CB = 0x6FA558C0 - D2L_BASE, RVA_CTRL = 0x6FA656B8 - D2L_BASE;
 static BYTE* g_base;
-static wchar_t* g_lab[2]; static int g_nlab;
+static wchar_t* g_l1, *g_l2;                   // tablica napisow D2Lang: 1. linia "CONVERT TO" (id 0x58CC), 2. linia "EXPANSION" (id 0x58CA)
 typedef void (__fastcall *SetTextFn)(void*, const wchar_t*);
-static SetTextFn g_setText;
+typedef void (__fastcall *SetLine2Fn)(void*, DWORD);
+static SetTextFn g_setText; static SetLine2Fn g_setLine2;
 static volatile LONG g_ok;
 
-static wchar_t g_txt[40];                      // wlasny bufor tekstu przycisku (dla SetText po kliknieciu)
 static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
 void Refresh(bool touchControl) {
-    if (!g_ok) return;
-    // \xFF c ; = fioletowy kolor D2. Teksty musza zmiescic sie w 20 znakach oryginalu (zapis w tablicy napisow).
-    const wchar_t* t = tzk::g_want ? L"\x00FF" L"c;Terror Zone: ON" : L"Terror Zone: OFF";
+    if (!g_ok || !g_l1 || !g_l2) return;
+    // \xFF c ; = fioletowy kolor D2 (ON). Teksty musza zmiescic sie w miejscu oryginalow ("CONVERT TO" = 10, "EXPANSION" = 9 znakow).
+    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR";
+    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE";
     __try {
-        wcscpy(g_txt, t);
-        for (int i = 0; i < g_nlab; i++) WriteLabel(g_lab[i], t);
+        WriteLabel(g_l1, t1); WriteLabel(g_l2, t2);
         void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
-        if (touchControl && ctrl && g_setText) g_setText(ctrl, g_txt);
+        if (touchControl && ctrl) {                                  // odswiez to, co juz widac na ekranie postaci
+            if (g_setText)  g_setText(ctrl, g_l1);
+            if (g_setLine2) g_setLine2(ctrl, 0x58CA);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu"); }
 }
 static int __stdcall OnClick(int) {
@@ -164,6 +167,7 @@ static DWORD WINAPI Worker(LPVOID) {
     __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     if (!ok) { Log("[menu] D2Launch.dll to nie ta wersja (deskryptor przycisku sie nie zgadza) - nic nie robie"); return 0; }
     g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
+    g_setLine2 = (SetLine2Fn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10032);
     // 1) od razu podmieniamy kliknieciem przycisku (ekran postaci powstaje dopiero po tym, jak gra dojdzie do menu)
     DWORD op;
     if (!VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { Log("[menu] VirtualProtect nie powiodl sie"); return 0; }
@@ -175,19 +179,15 @@ static DWORD WINAPI Worker(LPVOID) {
     typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
     GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
     if (!getStr) { Log("[menu] brak D2Lang#10004 - napis zostaje, kliknieciem i tak mozna przelaczac"); return 0; }
-    static const DWORD ids[2] = { 0x58CA, 0x58CC };
-    for (int t = 0; t < 1200 && !g_nlab; t++) {                      // do 60 s
-        for (int i = 0; i < 2; i++) {
-            wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
-            if (p && !_wcsicmp(p, L"Convert to Expansion") && g_nlab < 2) g_lab[g_nlab++] = p;
-        }
-        if (!g_nlab && (t == 100 || t == 600)) {                      // diagnostyka: co zwraca D2Lang dla tych id
-            for (int i = 0; i < 2; i++) { wchar_t* p = 0; __try { p = getStr(ids[i]); } __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; } Log("[menu] (po %d s) napis id 0x%X: \"%ls\"", t / 20, ids[i], p ? p : L"(brak)"); }
-        }
-        if (!g_nlab) Sleep(50);
+    for (int t = 0; t < 1200 && !(g_l1 && g_l2); t++) {                  // do 60 s
+        wchar_t* p1 = 0, *p2 = 0;
+        __try { p1 = getStr(0x58CC); p2 = getStr(0x58CA); } __except (EXCEPTION_EXECUTE_HANDLER) { p1 = p2 = 0; }
+        if (p1 && p2 && !_wcsicmp(p1, L"CONVERT TO") && !_wcsicmp(p2, L"EXPANSION")) { g_l1 = p1; g_l2 = p2; break; }
+        if (t == 100 || t == 600) Log("[menu] (po %d s) napisy: \"%ls\" / \"%ls\"", t / 20, p1 ? p1 : L"(brak)", p2 ? p2 : L"(brak)");
+        Sleep(50);
     }
-    if (!g_nlab) { Log("[menu] nie znaleziono napisu 'Convert to Expansion' po 60 s - napis bez zmian, klikniecie dziala"); return 0; }
-    Log("[menu] napis znaleziony (%d), ustawiam wedlug stanu", g_nlab);
+    if (!(g_l1 && g_l2)) { Log("[menu] nie znaleziono napisow 'CONVERT TO' / 'EXPANSION' po 60 s - napis bez zmian, klikniecie dziala"); return 0; }
+    Log("[menu] napisy znalezione, ustawiam wedlug stanu (%s)", tzk::g_want ? "ON" : "OFF");
     Refresh(false);
     return 0;
 }
