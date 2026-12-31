@@ -55,8 +55,8 @@ static int ParseKey(const char* t) {
 static int g_remember = 1;
 static void InitWant() {                      // wolane z DllMain, zanim ruszy jakikolwiek watek
     g_remember = GetPrivateProfileIntA("hotkey", "remember", 1, g_ini);
-    int startOn = GetPrivateProfileIntA("hotkey", "enabled", 1, g_ini);
-    g_want = g_remember ? (startOn != 0) : 1;
+    int startOn = GetPrivateProfileIntA("hotkey", "enabled", 0, g_ini);
+    g_want = g_remember ? (startOn != 0) : 0;      // domyslnie WYLACZONE (czarny napis); wlaczasz przyciskiem w menu
 }
 static void SaveWant() {
     if (!g_remember) return;
@@ -135,8 +135,8 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
 void Refresh(bool touchControl) {
     if (!g_ok || !g_l1 || !g_l2) return;
     // \xFF c ; = fioletowy kolor D2 (ON). Teksty musza zmiescic sie w miejscu oryginalow ("CONVERT TO" = 10, "EXPANSION" = 9 znakow).
-    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR";
-    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE";
+    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR";      // 1. linia (max 10 znakow): fioletowa gdy ON, czarna gdy OFF
+    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE";        // 2. linia (max 9 znakow)
     __try {
         WriteLabel(g_l1, t1); WriteLabel(g_l2, t2);
         void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
@@ -173,6 +173,16 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { Log("[menu] VirtualProtect nie powiodl sie"); return 0; }
     d[8] = (DWORD)(ULONG_PTR)&OnClick;
     VirtualProtect(&d[8], 4, op, &op);
+    // Gra wylacza przycisk 'Convert to Expansion', gdy zaznaczona postac jest juz Expansion (test bajtu [postac+0x324] & 0x20,
+    // VA 0x6FA55CE9, skok warunkowy je 0x6FA55CFF na VA 0x6FA55CF0). Zamieniamy go na skok bezwarunkowy, zeby przycisk byl zawsze klikalny.
+    {
+        BYTE* jp = b + (0x6FA55CF0 - D2L_BASE);
+        bool jok = false;
+        __try { jok = jp[0] == 0x74 && jp[1] == 0x0D; } __except (EXCEPTION_EXECUTE_HANDLER) { jok = false; }
+        DWORD op2;
+        if (jok && VirtualProtect(jp, 1, PAGE_EXECUTE_READWRITE, &op2)) { jp[0] = 0xEB; VirtualProtect(jp, 1, op2, &op2); FlushInstructionCache(GetCurrentProcess(), jp, 1); Log("[menu] przycisk bedzie aktywny rowniez dla postaci Expansion"); }
+        else Log("[menu] nie znaleziono miejsca blokady przycisku dla postaci Expansion (bajty %02X %02X)", jok ? 0x74 : jp[0], jok ? 0x0D : jp[1]);
+    }
     g_base = b; g_ok = 1;
     Log("[menu] przycisk 'Convert to Expansion' przelacza teraz Terror Zone (stan startowy: %s)", tzk::g_want ? "ON" : "OFF");
     // 2) napis: tablica napisow D2Lang laduje sie dopiero po starcie, wiec czekamy az 'Convert to Expansion' sie pojawi
