@@ -111,9 +111,43 @@ static void ApplyLevel(BYTE* q, int lvl) {
     volatile int* b = (volatile int*)(q + 0x58018); volatile int* mn = (volatile int*)(q + 0x5801C); volatile int* mx = (volatile int*)(q + 0x58020);
     if (*b != 0 || *mn != target || *mx != g_lvCap) { *b = 0; *mn = target; *mx = g_lvCap; Log("[level] poziom postaci %d -> TZ min=%d max=%d bonus=0", lvl, target, g_lvCap); }
 }
+// qol_ui.dll rysuje ikony buffow z prywatnej kopii grafik (robionej raz przy starcie procesu). Pod D2GL (-3dfx) ikony psuja sie od drugiej gry,
+// bo kopia ma caly czas te same adresy. Po wyjsciu do menu robimy wiec NOWA, pelna kopie (nowe adresy) i podmieniamy globalny wskaznik qol_ui.
+// Adresy w qol_ui.dll (ImageBase 0x10000000): 0x79E94 = wskaznik na kopie pliku komorek, 0x79E98 = liczba klatek.
+static int g_bfOn = 1, g_bfCount = 0;
+static void BuffRefresh() {
+    if (!g_bfOn) return;
+    HMODULE m = GetModuleHandleA("qol_ui.dll"); if (!m) return;
+    BYTE* b = (BYTE*)m;
+    __try {
+        // sprawdz wersje: kod rysowania zaczyna sie od 'mov edi,[qol_ui+0x79E94]' (8B 3D <adres>) pod RVA 0xDF4B
+        if (!(b[0xDF4B] == 0x8B && b[0xDF4C] == 0x3D && *(DWORD*)(b + 0xDF4D) == (DWORD)(b + 0x79E94))) { Log("[buffs] inna wersja qol_ui.dll - nic nie robie"); g_bfOn = 0; return; }
+        DWORD* pG = (DWORD*)(b + 0x79E94); int n = *(int*)(b + 0x79E98);
+        DWORD* oldH = (DWORD*)*pG;
+        if (!oldH || n <= 0 || n > 512) return;
+        DWORD hdr = (DWORD)n * 4 + 0x18;
+        BYTE* nh = (BYTE*)VirtualAlloc(0, hdr, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!nh) return;
+        memcpy(nh, oldH, hdr);
+        int copied = 0;
+        for (int i = 0; i < n; i++) {
+            BYTE* fp = (BYTE*)oldH[6 + i];                     // tablica wskaznikow klatek zaczyna sie od +0x18
+            if (!fp) continue;
+            DWORD dl = *(DWORD*)(fp + 0x1C);                   // dlugosc danych klatki
+            if (dl < 1 || dl > 0x10000) { ((DWORD*)nh)[6 + i] = 0; continue; }
+            BYTE* nf = (BYTE*)VirtualAlloc(0, dl + 0x20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!nf) { ((DWORD*)nh)[6 + i] = 0; continue; }
+            memcpy(nf, fp, dl + 0x20);
+            ((DWORD*)nh)[6 + i] = (DWORD)nf; copied++;
+        }
+        *pG = (DWORD)nh;                                        // od teraz rysowanie uzywa nowej kopii (stara zostaje w pamieci, kilkadziesiat KB)
+        g_bfCount++;
+        Log("[buffs] nowa kopia ikon qol_ui: %d klatek, stary=%p nowy=%p (odswiezen: %d)", copied, oldH, nh, g_bfCount);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[buffs] blad przy odswiezaniu ikon - wylaczam"); g_bfOn = 0; }
+}
 static DWORD WINAPI Worker(LPVOID) {
     g_lvOn   = GetPrivateProfileIntA("tzlevel", "enabled", 1, g_ini);
     g_lvOffs = GetPrivateProfileIntA("tzlevel", "level_offset", 2, g_ini);
+    g_bfOn   = GetPrivateProfileIntA("buffs", "refresh_icons", 1, g_ini);
     g_lvCap  = GetPrivateProfileIntA("tzlevel", "level_cap", 96, g_ini); if (g_lvCap < 1) g_lvCap = 1; if (g_lvCap > 110) g_lvCap = 110;
     char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
     int vk = ParseKey(kb);
@@ -144,6 +178,7 @@ static DWORD WINAPI Worker(LPVOID) {
                 if (!leftAt) leftAt = GetTickCount();
                 if (GetTickCount() - leftAt > 1500) { guess = ScanAllSaves(&guessLvl); needScan = false; Log("[hotkey] menu: przeskanowano zapisy (Baal zabity u ktorejs postaci=%d, poziom=%d)", guess, guessLvl); }
             }
+            if (!inGame && wasIn) BuffRefresh();            // wyjscie z gry do menu: nowa kopia ikon qol_ui (obejscie D2GL)
             if (inGame && !wasIn) {
                 baalVal = (lastChar >= 0) ? lastChar : guess; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; confirmed = false; lastEff = -1;
                 { int lv = lastLvl > 0 ? lastLvl : guessLvl; if (baalVal == 1 && lv > 0) ApplyLevel(q, lv); }   // od razu, przed utworzeniem obszarow
