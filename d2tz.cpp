@@ -111,10 +111,13 @@ static void ApplyLevel(BYTE* q, int lvl) {
     volatile int* b = (volatile int*)(q + 0x58018); volatile int* mn = (volatile int*)(q + 0x5801C); volatile int* mx = (volatile int*)(q + 0x58020);
     if (*b != 0 || *mn != target || *mx != g_lvCap) { *b = 0; *mn = target; *mx = g_lvCap; Log("[level] poziom postaci %d -> TZ min=%d max=%d bonus=0", lvl, target, g_lvCap); }
 }
-// qol_ui.dll rysuje ikony buffow z prywatnej kopii grafik (robionej raz przy starcie procesu). Pod D2GL (-3dfx) ikony psuja sie od drugiej gry,
-// bo kopia ma caly czas te same adresy. Po wyjsciu do menu robimy wiec NOWA, pelna kopie (nowe adresy) i podmieniamy globalny wskaznik qol_ui.
-// Adresy w qol_ui.dll (ImageBase 0x10000000): 0x79E94 = wskaznik na kopie pliku komorek, 0x79E98 = liczba klatek.
+// qol_ui.dll rysuje ikony buffow z prywatnej kopii grafik (robionej raz przy starcie procesu). Pod 3dfx/D2GL renderer (D2Glide.dll) zapisuje stan
+// cache'u w samych danych rysowanych grafik; kopia zyje caly proces, wiec po nowej grze ma nieaktualny stan (zepsute ikony, blad 'line #193' w D2Glide).
+// Na poczatku KAZDEJ kolejnej gry (w watku gry, w haku klatki) wczytujemy wiec ikony od nowa z qol_ui.mpq (ta sama funkcja gry, ktorej uzywa qol_ui),
+// robimy z nich czysta, pelna kopie i podmieniamy globalny wskaznik qol_ui. Adresy w qol_ui.dll (ImageBase 0x10000000):
+// 0x79E94 = wskaznik na kopie pliku komorek, 0x79E98 = liczba klatek, 0x79B44 = funkcja LoadCellFile (fastcall: sciezka, 0), 0x52097 = sciezka ikon.
 static int g_bfOn = 1, g_bfCount = 0;
+typedef void* (__fastcall *LoadCellFn)(const char*, int);
 static void BuffRefresh() {
     if (!g_bfOn) return;
     HMODULE m = GetModuleHandleA("qol_ui.dll"); if (!m) return;
@@ -124,24 +127,29 @@ static void BuffRefresh() {
         if (!(b[0xDF4B] == 0x8B && b[0xDF4C] == 0x3D && *(DWORD*)(b + 0xDF4D) == (DWORD)(b + 0x79E94))) { Log("[buffs] inna wersja qol_ui.dll - nic nie robie"); g_bfOn = 0; return; }
         DWORD* pG = (DWORD*)(b + 0x79E94); int n = *(int*)(b + 0x79E98);
         DWORD* oldH = (DWORD*)*pG;
-        if (!oldH || n <= 0 || n > 512) return;
+        LoadCellFn load = (LoadCellFn)*(DWORD*)(b + 0x79B44);
+        if (!oldH || n <= 0 || n > 512 || !load) return;          // qol_ui jeszcze nie zaladowal ikon (pierwsza klatka) - nic nie robimy
+        DWORD* src = (DWORD*)load((const char*)(b + 0x52097), 0); // swieze, nietkniete dane z qol_ui.mpq
+        if (!src || (int)src[5] != n) { Log("[buffs] swiezy plik ikon nieprawidlowy (%p, klatek %d, oczekiwano %d)", src, src ? (int)src[5] : -1, n); return; }
         DWORD hdr = (DWORD)n * 4 + 0x18;
         BYTE* nh = (BYTE*)VirtualAlloc(0, hdr, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!nh) return;
-        memcpy(nh, oldH, hdr);
+        memcpy(nh, src, hdr);
         int copied = 0;
         for (int i = 0; i < n; i++) {
-            BYTE* fp = (BYTE*)oldH[6 + i];                     // tablica wskaznikow klatek zaczyna sie od +0x18
+            BYTE* fp = (BYTE*)src[6 + i];                       // tablica wskaznikow klatek zaczyna sie od +0x18
+            ((DWORD*)nh)[6 + i] = 0;
             if (!fp) continue;
-            DWORD dl = *(DWORD*)(fp + 0x1C);                   // dlugosc danych klatki
-            if (dl < 1 || dl > 0x10000) { ((DWORD*)nh)[6 + i] = 0; continue; }
+            DWORD dl = *(DWORD*)(fp + 0x1C);                    // dlugosc danych klatki
+            if (dl < 1 || dl > 0x10000) continue;
             BYTE* nf = (BYTE*)VirtualAlloc(0, dl + 0x20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!nf) { ((DWORD*)nh)[6 + i] = 0; continue; }
+            if (!nf) continue;
             memcpy(nf, fp, dl + 0x20);
             ((DWORD*)nh)[6 + i] = (DWORD)nf; copied++;
         }
-        *pG = (DWORD)nh;                                        // od teraz rysowanie uzywa nowej kopii (stara zostaje w pamieci, kilkadziesiat KB)
+        if (copied < n / 2) { Log("[buffs] skopiowano tylko %d z %d klatek - nie podmieniam", copied, n); return; }
+        *pG = (DWORD)nh;                                        // od teraz rysowanie uzywa nowej, czystej kopii (stara zostaje w pamieci, kilkadziesiat KB)
         g_bfCount++;
-        Log("[buffs] nowa kopia ikon qol_ui: %d klatek, stary=%p nowy=%p (odswiezen: %d)", copied, oldH, nh, g_bfCount);
+        Log("[buffs] nowa, czysta kopia ikon z qol_ui.mpq: %d klatek, stary=%p nowy=%p (odswiezen: %d)", copied, oldH, nh, g_bfCount);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[buffs] blad przy odswiezaniu ikon - wylaczam"); g_bfOn = 0; }
 }
 static DWORD WINAPI Worker(LPVOID) {
@@ -178,7 +186,6 @@ static DWORD WINAPI Worker(LPVOID) {
                 if (!leftAt) leftAt = GetTickCount();
                 if (GetTickCount() - leftAt > 1500) { guess = ScanAllSaves(&guessLvl); needScan = false; Log("[hotkey] menu: przeskanowano zapisy (Baal zabity u ktorejs postaci=%d, poziom=%d)", guess, guessLvl); }
             }
-            if (!inGame && wasIn) BuffRefresh();            // wyjscie z gry do menu: nowa kopia ikon qol_ui (obejscie D2GL)
             if (inGame && !wasIn) {
                 baalVal = (lastChar >= 0) ? lastChar : guess; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; confirmed = false; lastEff = -1;
                 { int lv = lastLvl > 0 ? lastLvl : guessLvl; if (baalVal == 1 && lv > 0) ApplyLevel(q, lv); }   // od razu, przed utworzeniem obszarow
@@ -504,14 +511,16 @@ static int TextWidth(const wchar_t* t) {
     return (int)w;
 }
 
+static bool g_bfDone = false;
 static void Draw() {
     if (g_dead) return;
     __try {
         DWORD now = GetTickCount();
         // hak jest wolany co klatke tylko w grze; dluzsza przerwa = bylismy w menu / nowa gra
-        if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; g_fresh = true; }
+        if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; g_fresh = true; g_bfDone = false; }
         g_lastCall = now;
-        if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; g_fresh = true; return; }
+        if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; g_fresh = true; g_bfDone = false; return; }
+        if (!g_bfDone) { g_bfDone = true; tzk::BuffRefresh(); }        // poczatek gry (watek gry): czyste ikony qol_ui
         if (tzk::g_pending) {                                    // klawisz przelaczyl Terror Zone: komunikat z watku gry
             LONG p = tzk::g_pending; tzk::g_pending = 0;
             Chat(p == 1 ? L"Terror Zone: ON" : L"Terror Zone: OFF", L"", L"");
