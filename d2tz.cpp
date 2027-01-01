@@ -73,7 +73,7 @@ static bool SaveDir(char* out, size_t cap) {
     char* sl = strrchr(path, '\\'); if (!sl) return false; *sl = 0;
     _snprintf(out, cap - 1, "%s\\Save", path); out[cap - 1] = 0; return true;
 }
-static int BaalFromFile(const char* file, bool quiet) {
+static int BaalFromFile(const char* file, bool quiet, int* lvlOut = 0) {
     HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) { if (!quiet) Log("[hotkey] nie moge otworzyc zapisu postaci: %s", file); return -1; }
     BYTE buf[0x14F + 10 + 3 * 96 + 16]; DWORD rd = 0;
@@ -83,25 +83,38 @@ static int BaalFromFile(const char* file, bool quiet) {
     const BYTE* hell = buf + 0x14F + 10 + 2 * 96;
     unsigned w = hell[80] | (hell[81] << 8);
     int done = (w & 0x0001) && (w & 0x1000);
+    if (lvlOut) *lvlOut = buf[0x2B];                                   // poziom postaci: bajt 0x2B naglowka .d2s
     if (!quiet) Log("[hotkey] zapis %s: quest Baal w Hellu = 0x%04X -> %s", file, w, done ? "zabity" : "niezabity");
     return done ? 1 : 0;
 }
-static int BaalFromSave(const char* name) {
+static int BaalFromSave(const char* name, int* lvlOut = 0) {
     char dir[MAX_PATH * 2]; if (!SaveDir(dir, sizeof(dir))) return -1;
     char file[MAX_PATH * 2 + 40]; _snprintf(file, sizeof(file) - 1, "%s\\%s.d2s", dir, name); file[sizeof(file) - 1] = 0;
-    return BaalFromFile(file, false);
+    return BaalFromFile(file, false, lvlOut);
 }
 // Wstepne przypuszczenie przed wejsciem do gry (w menu): 1 jesli KTORAKOLWIEK postac w Save\ ma zabitego Baala w Hellu, 0 jesli zadna, -1 brak zapisow.
-static int ScanAllSaves() {
+static int ScanAllSaves(int* lvlOut) {
     char dir[MAX_PATH * 2]; if (!SaveDir(dir, sizeof(dir))) return -1;
     char pat[MAX_PATH * 2 + 8]; _snprintf(pat, sizeof(pat) - 1, "%s\\*.d2s", dir); pat[sizeof(pat) - 1] = 0;
     WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd); if (h == INVALID_HANDLE_VALUE) return -1;
     int res = -1;
     do { char f[MAX_PATH * 2 + 40]; _snprintf(f, sizeof(f) - 1, "%s\\%s", dir, fd.cFileName); f[sizeof(f) - 1] = 0;
-         int r = BaalFromFile(f, true); if (r == 1) { res = 1; break; } if (r == 0) res = 0; } while (FindNextFileA(h, &fd));
+         int lv = 0; int r = BaalFromFile(f, true, &lv); if (r == 1) { res = 1; if (lvlOut) *lvlOut = lv; break; } if (r == 0) res = 0; } while (FindNextFileA(h, &fd));
     FindClose(h); return res;
 }
+// Poziom stref TZ (qol.dll: level_bonus/hell_min_level/hell_max_level). Liczymy z poziomu postaci z PLIKU ZAPISU i ustawiamy od razu
+// przy wejsciu do gry - zanim qol.dll stworzy obszary (wczesniej poziom byl czytany z gry z opoznieniem i obszary dostawaly wartosci poprzedniej postaci).
+static int g_lvOn = 1, g_lvOffs = 2, g_lvCap = 96;
+static void ApplyLevel(BYTE* q, int lvl) {
+    if (!g_lvOn || lvl < 1) return;
+    int target = lvl + g_lvOffs; if (target > g_lvCap) target = g_lvCap;
+    volatile int* b = (volatile int*)(q + 0x58018); volatile int* mn = (volatile int*)(q + 0x5801C); volatile int* mx = (volatile int*)(q + 0x58020);
+    if (*b != 0 || *mn != target || *mx != g_lvCap) { *b = 0; *mn = target; *mx = g_lvCap; Log("[level] poziom postaci %d -> TZ min=%d max=%d bonus=0", lvl, target, g_lvCap); }
+}
 static DWORD WINAPI Worker(LPVOID) {
+    g_lvOn   = GetPrivateProfileIntA("tzlevel", "enabled", 1, g_ini);
+    g_lvOffs = GetPrivateProfileIntA("tzlevel", "level_offset", 2, g_ini);
+    g_lvCap  = GetPrivateProfileIntA("tzlevel", "level_cap", 96, g_ini); if (g_lvCap < 1) g_lvCap = 1; if (g_lvCap > 110) g_lvCap = 110;
     char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
     int vk = ParseKey(kb);
     int remember = g_remember;
@@ -117,7 +130,7 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
     g_q = q; g_ready = 1;
     Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
-    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0; int guess = -1, lastChar = -1; bool confirmed = false; DWORD lastScan = 0;
+    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0; int guess = -1, lastChar = -1, guessLvl = 0, lastLvl = 0; bool confirmed = false; bool needScan = true; DWORD leftAt = 0;
     for (;;) {
         Sleep(40);
         __try {
@@ -126,9 +139,14 @@ static DWORD WINAPI Worker(LPVOID) {
             // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu: odczyt z pliku Save\<postac>.d2s (BaalFromSave), raz po wejsciu do gry.
             // Przed wejsciem do gry (w menu) przygotowujemy przypuszczenie z plikow zapisu; w chwili wejscia flaga od razu ma sensowna wartosc
             // (qol.dll losuje strefy zaraz po wejsciu, wiec nie wolno czekac). Potem, jak tylko jest nazwa postaci, czytamy jej prawdziwy zapis.
-            if (!inGame && GetTickCount() - lastScan > 2000) { lastScan = GetTickCount(); guess = ScanAllSaves(); }
+            if (inGame) { needScan = true; leftAt = 0; }
+            else if (needScan) {                     // raz po wejsciu do menu (1,5 s po wyjsciu z gry, zeby zapis byl juz na dysku)
+                if (!leftAt) leftAt = GetTickCount();
+                if (GetTickCount() - leftAt > 1500) { guess = ScanAllSaves(&guessLvl); needScan = false; Log("[hotkey] menu: przeskanowano zapisy (Baal zabity u ktorejs postaci=%d, poziom=%d)", guess, guessLvl); }
+            }
             if (inGame && !wasIn) {
                 baalVal = (lastChar >= 0) ? lastChar : guess; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; confirmed = false; lastEff = -1;
+                { int lv = lastLvl > 0 ? lastLvl : guessLvl; if (baalVal == 1 && lv > 0) ApplyLevel(q, lv); }   // od razu, przed utworzeniem obszarow
                 Log("[hotkey] wejscie do gry: wstepnie Baal=%d (ostatnia postac=%d, zapisy=%d)", baalVal, lastChar, guess);
             }
             wasIn = inGame;
@@ -137,8 +155,8 @@ static DWORD WINAPI Worker(LPVOID) {
                 BYTE* pd = pl ? *(BYTE**)(pl + 0x14) : 0;                          // PlayerData: na poczatku nazwa postaci (char[16])
                 if (pd && pd[0] >= 0x20) {
                     char nm[20] = {0}; memcpy(nm, pd, 16); nm[16] = 0;
-                    int r = BaalFromSave(nm);
-                    if (r >= 0) { baalVal = r; lastChar = r; confirmed = true; }
+                    int lv = 0; int r = BaalFromSave(nm, &lv);
+                    if (r >= 0) { baalVal = r; lastChar = r; confirmed = true; if (r == 1 && lv > 0) { lastLvl = lv; ApplyLevel(q, lv); } }
                     else if (++baalFails >= 3) { baalVal = 0; confirmed = true; }     // 3 nieudane proby: zablokowane
                 }
             }
@@ -292,37 +310,8 @@ static DWORD WINAPI Worker(LPVOID) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     if (!ok) { Log("qol.dll to nie ta wersja - nic nie robie"); return 0; }
 
-    GetPlayerFn getPlayer = (GetPlayerFn)((BYTE*)client + OFF_GETPLAYER);
-    GetStatFn getStat = (GetStatFn)GetProcAddress(common, (LPCSTR)(ULONG_PTR)ORD_GETSTAT);
-    if (!getStat) { Log("brak D2Common #%d", ORD_GETSTAT); return 0; }
-    volatile int* pBonus = (volatile int*)(q + QOL_RVA_BONUS);
-    volatile int* pMin   = (volatile int*)(q + QOL_RVA_MIN);
-    volatile int* pMax   = (volatile int*)(q + QOL_RVA_MAX);
-    Log("qol.dll=%p, domyslnie z ini: bonus=%d min=%d max=%d", q, *pBonus, *pMin, *pMax);
-
-    int lastLvl = -1; bool wasIn = false; DWORD since = 0, lastRead = 0;
-    for (;;) {
-        Sleep(500);
-        // Poziom postaci czytamy z tego watku tylko chwile po wejsciu do gry i potem co 60 s (GetUnitStat z obcego watku w trakcie BO/BC jest ryzykowne).
-        bool inG = false;
-        __try { inG = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1; } __except (EXCEPTION_EXECUTE_HANDLER) { inG = false; }
-        DWORD now = GetTickCount();
-        if (inG && !wasIn) { since = now; lastRead = 0; }
-        wasIn = inG;
-        if (!inG) continue;
-        if (now - since < 3000) continue;
-        if (lastRead && now - lastRead < 60000) continue;
-        lastRead = now;
-        int lvl = 0;
-        __try { void* me = getPlayer(); if (me) lvl = getStat(me, STAT_LEVEL, 0); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { lvl = 0; }
-        if (lvl < 1 || lvl > 99) { lastRead = 0; continue; }
-        if (lvl == lastLvl && *pBonus == 0 && *pMax == cap) continue;
-        int target = lvl + offs; if (target > cap) target = cap;
-        *pBonus = 0; *pMin = target; *pMax = cap;
-        if (lvl != lastLvl) Log("poziom postaci %d -> TZ min=%d max=%d bonus=0", lvl, target, cap);
-        lastLvl = lvl;
-    }
+    Log("[level] poziomy stref ustawia teraz glowny watek (z pliku zapisu, od razu po wejsciu do gry)");
+    return 0;
 }
 
 
@@ -780,7 +769,6 @@ static void __fastcall Hook(const wchar_t* t, int x, int y, DWORD color, DWORD u
                         wchar_t buf[80]; buf[0] = 0xFF; buf[1] = L'c'; buf[2] = L';';
                         int k = 0; for (; p[k] && k < 70; k++) buf[3 + k] = p[k];
                         buf[3 + k] = 0;
-                        static int n; if (n++ < 40) Log("fiolet: \"%ls\" kolor=%lu x=%d y=%d", p, (unsigned long)color, x, y);
                         g_orig(buf, x, y, (DWORD)g_color, unk);
                         return;
                     }
