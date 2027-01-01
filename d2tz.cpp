@@ -63,6 +63,27 @@ static void SaveWant() {
     char v[4]; wsprintfA(v, "%d", (int)g_want);
     WritePrivateProfileStringA("hotkey", "enabled", v, g_ini);
 }
+// Quest 'Eve of Destruction' (Baal) w Hellu czytamy z pliku zapisu postaci Save\<nazwa>.d2s (to ten sam plik, z ktorego gra wczytuje postac).
+// Format: od 0x14F naglowek 'Woo!' (10 B), potem 3 x 96 B (Normal, Nightmare, Hell), kazdy 48 slow; Akt V = slowa 32..41, Eve of Destruction = slowo 40.
+// Ukonczony quest ma bity 0x0001 i 0x1000 (u postaci z Baalem w Hellu: 0x175D, bez Baala: 0).
+// Zwraca 1 = zabity, 0 = nie, -1 = nie udalo sie odczytac.
+static int BaalFromSave(const char* name) {
+    char path[MAX_PATH * 2]; DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (!n) return -1;
+    char* sl = strrchr(path, '\\'); if (!sl) return -1; *sl = 0;
+    char file[MAX_PATH * 2]; _snprintf(file, sizeof(file) - 1, "%s\\Save\\%s.d2s", path, name); file[sizeof(file) - 1] = 0;
+    HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { Log("[hotkey] nie moge otworzyc zapisu postaci: %s", file); return -1; }
+    static BYTE buf[0x14F + 10 + 3 * 96 + 16]; DWORD rd = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &rd, NULL); CloseHandle(h);
+    if (!ok || rd < 0x14F + 10 + 3 * 96) { Log("[hotkey] zapis postaci za krotki (%lu B)", (unsigned long)rd); return -1; }
+    if (memcmp(buf + 0x14F, "Woo!", 4) != 0) { Log("[hotkey] zapis postaci: brak naglowka questow 'Woo!'"); return -1; }
+    const BYTE* hell = buf + 0x14F + 10 + 2 * 96;
+    unsigned w = hell[80] | (hell[81] << 8);
+    int done = (w & 0x0001) && (w & 0x1000);
+    Log("[hotkey] zapis %s: quest Baal w Hellu = 0x%04X -> %s", file, w, done ? "zabity" : "niezabity");
+    return done ? 1 : 0;
+}
 static DWORD WINAPI Worker(LPVOID) {
     char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
     int vk = ParseKey(kb);
@@ -79,24 +100,29 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
     g_q = q; g_ready = 1;
     Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
-    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0;
+    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0;
     for (;;) {
         Sleep(40);
         __try {
             volatile int* f = (volatile int*)(q + Q_ENABLE);
             bool inGame = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1;
-            // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu. Odpowiedz bierzemy z qol.dll: jego kod swiecenia (glow) liczy
-            // 'quest Baala w Hellu wykonany' i trzyma wynik w pamieci (Q_BAAL_VAL, dla gracza Q_BAAL_KEY). Wymaga [glow] enabled=1 w qol.ini.
-            if (inGame && !wasIn) {                                           // nowa gra: wymus swieze przeliczenie dla tej postaci
-                *(volatile int*)(q + Q_BAAL_REQ) = 1;
-                *(volatile DWORD*)(q + Q_BAAL_KEY) = 0; *(volatile int*)(q + Q_BAAL_VAL) = 0;
-                baalSince = GetTickCount(); baalLogged = 0;
-            }
+            // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu: odczyt z pliku Save\<postac>.d2s (BaalFromSave), raz po wejsciu do gry.
+            if (inGame && !wasIn) { baalVal = -1; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; }
             wasIn = inGame;
-            bool baalOk = !inGame || (*(volatile DWORD*)(q + Q_BAAL_KEY) != 0 && *(volatile int*)(q + Q_BAAL_VAL) != 0);
+            if (inGame && baalVal < 0 && GetTickCount() - baalSince > 1500) {      // chwila po wejsciu, zeby postac byla wczytana
+                BYTE* pl = ((BYTE*(__stdcall*)(void))((BYTE*)client + 0x613C0))();
+                BYTE* pd = pl ? *(BYTE**)(pl + 0x14) : 0;                          // PlayerData: na poczatku nazwa postaci (char[16])
+                if (pd) {
+                    char nm[20] = {0}; memcpy(nm, pd, 16); nm[16] = 0;
+                    baalVal = BaalFromSave(nm);
+                    baalSince = GetTickCount();
+                    if (baalVal < 0 && ++baalFails >= 3) baalVal = 0;                 // 3 nieudane proby: zostaje zablokowane
+                }
+            }
+            bool baalOk = !inGame || baalVal == 1;
             int eff = (g_want && baalOk) ? 1 : 0;
-            if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, baalOk ? "tak" : "nie", eff ? "ON" : "OFF"); lastEff = eff; }
-            if (inGame && !baalOk && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez wyniku 'Baal w Hellu' - jesli postac go zabila, sprawdz [glow] enabled=1 w qol.ini"); }
+            if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, baalVal < 0 ? "brak odczytu" : (baalOk ? "tak" : "nie"), eff ? "ON" : "OFF"); lastEff = eff; }
+            if (inGame && baalVal < 0 && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez odczytu questa Baala (plik zapisu postaci)"); }
             if (*f != eff) { *f = eff; }                                       // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
             bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
             if (down && !wasDown && inGame) {
@@ -132,75 +158,74 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
+// Tylko 2. linia (ZONE) zmienia kolor: gra czyta ja z tablicy napisow przy kazdym rysowaniu, wiec zmiana jest natychmiastowa.
+// 1. linia (TERROR) zostaje zawsze oryginalnie czarna - zmiana jej na zywo (D2Win#10086) konczy sie bledem gry 'Unrecoverable internal error'.
+static const wchar_t* T1() { return L"TERROR"; }                                                        // 1. linia (limit 10 znakow)
+static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE" : L"ZONE"; }                      // 2. linia (limit 9 znakow)
 void Refresh(bool touchControl) {
+    (void)touchControl;
     if (!g_ok || !g_l1 || !g_l2) return;
-    // \xFF c ; = fioletowy kolor D2 (ON). Teksty musza zmiescic sie w miejscu oryginalow ("CONVERT TO" = 10, "EXPANSION" = 9 znakow).
-    // WAZNE: oba stany musza miec TA SAMA dlugosc (9 i 7 znakow). Kontrolka kopiuje napis do bufora o dlugosci z chwili tworzenia ekranu;
-    // dluzszy tekst po kliknieciu przepelnialby go i wywalal gre. Czarny napis ma dlatego niewidoczne spacje na koncu.
-    const wchar_t* t1 = tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR   ";     // 1. linia (limit 10 znakow w tablicy napisow)
-    const wchar_t* t2 = tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE   ";       // 2. linia (limit 9 znakow)
-    __try {
-        WriteLabel(g_l1, t1); WriteLabel(g_l2, t2);
-        void* ctrl = g_base ? *(void**)(g_base + RVA_CTRL) : 0;
-        if (touchControl && ctrl) {                                  // odswiez to, co juz widac na ekranie postaci
-            if (g_setText)  g_setText(ctrl, g_l1);
-            if (g_setLine2) g_setLine2(ctrl, 0x58CA);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu"); }
+    __try { WriteLabel(g_l1, T1()); WriteLabel(g_l2, T2()); }       // 2. linia jest czytana z tablicy przy kazdym rysowaniu
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu w tablicy"); }
 }
 static int __stdcall OnClick(int) {
     tzk::g_want = tzk::g_want ? 0 : 1;
+    Log("[menu] klik: krok 1 (stan zmieniony: %s)", tzk::g_want ? "ON" : "OFF");
     tzk::SaveWant();
-    Log("[menu] klik: Terror Zone %s", tzk::g_want ? "ON" : "OFF");
-    Refresh(true);
+    Log("[menu] klik: krok 2 (zapisano)");
+    Refresh(false);
+    Log("[menu] klik: krok 3 (napisy w tablicy zmienione) - koniec");
     return 1;
 }
+// Pilnuje ekranu menu w petli: po wejsciu do gry i powrocie gra laduje D2Launch/napisy od nowa i przywraca oryginaly,
+// wiec poprawki (klikniecie, odblokowanie przycisku, napisy) nakladamy ponownie za kazdym razem.
+static void PatchLaunch(BYTE* b) {
+    DWORD* d = (DWORD*)(b + RVA_DESC);
+    bool orig = false, mine = false;
+    __try { orig = d[0] == 6 && d[1] == 0xE9 && d[2] == 0x210 && d[3] == 0xA8 && d[4] == 0x3C && d[8] == (DWORD)(b + RVA_CB);
+            mine = d[0] == 6 && d[1] == 0xE9 && d[2] == 0x210 && d[8] == (DWORD)(ULONG_PTR)&OnClick; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (orig) {
+        DWORD op;
+        if (VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { d[8] = (DWORD)(ULONG_PTR)&OnClick; VirtualProtect(&d[8], 4, op, &op); Log("[menu] (re)patch: klikniecie przycisku"); }
+    } else if (!mine) { static int warned; if (!warned++) Log("[menu] D2Launch.dll to nie ta wersja (deskryptor przycisku sie nie zgadza) - nic nie robie"); return; }
+    BYTE* jp = b + (0x6FA55CF0 - D2L_BASE);
+    bool jok = false;
+    __try { jok = jp[0] == 0x74 && jp[1] == 0x0D; } __except (EXCEPTION_EXECUTE_HANDLER) { jok = false; }
+    DWORD op2;
+    if (jok && VirtualProtect(jp, 1, PAGE_EXECUTE_READWRITE, &op2)) { jp[0] = 0xEB; VirtualProtect(jp, 1, op2, &op2); FlushInstructionCache(GetCurrentProcess(), jp, 1); Log("[menu] (re)patch: przycisk aktywny rowniez dla postaci Expansion"); }
+    g_base = b; g_ok = 1;
+}
 static DWORD WINAPI Worker(LPVOID) {
-    HMODULE l = 0, lang = 0, win = 0;
-    for (int i = 0; i < 6000 && !(l = GetModuleHandleA("D2Launch.dll")); i++) Sleep(10);
-    if (!l) { Log("[menu] brak D2Launch.dll"); return 0; }
-    for (int i = 0; i < 3000 && !(lang = GetModuleHandleA("D2Lang.dll")); i++) Sleep(10);
+    HMODULE lang = 0, win = 0;
+    for (int i = 0; i < 6000 && !(lang = GetModuleHandleA("D2Lang.dll")); i++) Sleep(10);
     for (int i = 0; i < 3000 && !(win = GetModuleHandleA("D2Win.dll")); i++) Sleep(10);
     if (!lang || !win) { Log("[menu] brak D2Lang/D2Win"); return 0; }
-    BYTE* b = (BYTE*)l;
-    DWORD* d = (DWORD*)(b + RVA_DESC);
-    bool ok = false;
-    __try { ok = d[0] == 6 && d[1] == 0xE9 && d[2] == 0x210 && d[3] == 0xA8 && d[4] == 0x3C && d[8] == (DWORD)(b + RVA_CB); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
-    if (!ok) { Log("[menu] D2Launch.dll to nie ta wersja (deskryptor przycisku sie nie zgadza) - nic nie robie"); return 0; }
-    g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
-    g_setLine2 = (SetLine2Fn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10032);
-    // 1) od razu podmieniamy kliknieciem przycisku (ekran postaci powstaje dopiero po tym, jak gra dojdzie do menu)
-    DWORD op;
-    if (!VirtualProtect(&d[8], 4, PAGE_READWRITE, &op)) { Log("[menu] VirtualProtect nie powiodl sie"); return 0; }
-    d[8] = (DWORD)(ULONG_PTR)&OnClick;
-    VirtualProtect(&d[8], 4, op, &op);
-    // Gra wylacza przycisk 'Convert to Expansion', gdy zaznaczona postac jest juz Expansion (test bajtu [postac+0x324] & 0x20,
-    // VA 0x6FA55CE9, skok warunkowy je 0x6FA55CFF na VA 0x6FA55CF0). Zamieniamy go na skok bezwarunkowy, zeby przycisk byl zawsze klikalny.
-    {
-        BYTE* jp = b + (0x6FA55CF0 - D2L_BASE);
-        bool jok = false;
-        __try { jok = jp[0] == 0x74 && jp[1] == 0x0D; } __except (EXCEPTION_EXECUTE_HANDLER) { jok = false; }
-        DWORD op2;
-        if (jok && VirtualProtect(jp, 1, PAGE_EXECUTE_READWRITE, &op2)) { jp[0] = 0xEB; VirtualProtect(jp, 1, op2, &op2); FlushInstructionCache(GetCurrentProcess(), jp, 1); Log("[menu] przycisk bedzie aktywny rowniez dla postaci Expansion"); }
-        else Log("[menu] nie znaleziono miejsca blokady przycisku dla postaci Expansion (bajty %02X %02X)", jok ? 0x74 : jp[0], jok ? 0x0D : jp[1]);
-    }
-    g_base = b; g_ok = 1;
-    Log("[menu] przycisk 'Convert to Expansion' przelacza teraz Terror Zone (stan startowy: %s)", tzk::g_want ? "ON" : "OFF");
-    // 2) napis: tablica napisow D2Lang laduje sie dopiero po starcie, wiec czekamy az 'Convert to Expansion' sie pojawi
     typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
     GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
-    if (!getStr) { Log("[menu] brak D2Lang#10004 - napis zostaje, kliknieciem i tak mozna przelaczac"); return 0; }
-    for (int t = 0; t < 1200 && !(g_l1 && g_l2); t++) {                  // do 60 s
+    if (!getStr) { Log("[menu] brak D2Lang#10004"); return 0; }
+    Log("[menu] straznik menu uruchomiony (stan startowy: %s)", tzk::g_want ? "ON" : "OFF");
+    bool loggedStr = false;
+    for (;;) {
+        Sleep(150);
+        {   // W GRZE strazniki nie robi NIC (zadnych wywolan D2Lang/D2Win z tego watku: gra robi to samo z wlasnego watku i sie gryzie).
+            HMODULE cl = GetModuleHandleA("D2Client.dll");
+            if (cl) { DWORD ig = 0; __try { ig = *(DWORD*)((BYTE*)cl + 0xF79E0); } __except (EXCEPTION_EXECUTE_HANDLER) { ig = 0; } if (ig == 1) { loggedStr = false; g_l1 = g_l2 = 0; continue; } }
+        }
+        HMODULE l = GetModuleHandleA("D2Launch.dll");
+        if (!l) { g_ok = 0; g_l1 = g_l2 = 0; loggedStr = false; continue; }
+        PatchLaunch((BYTE*)l);
+        if (!g_ok) continue;
         wchar_t* p1 = 0, *p2 = 0;
         __try { p1 = getStr(0x58CC); p2 = getStr(0x58CA); } __except (EXCEPTION_EXECUTE_HANDLER) { p1 = p2 = 0; }
-        if (p1 && p2 && !_wcsicmp(p1, L"CONVERT TO") && !_wcsicmp(p2, L"EXPANSION")) { g_l1 = p1; g_l2 = p2; break; }
-        if (t == 100 || t == 600) Log("[menu] (po %d s) napisy: \"%ls\" / \"%ls\"", t / 20, p1 ? p1 : L"(brak)", p2 ? p2 : L"(brak)");
-        Sleep(50);
+        if (!p1 || !p2) continue;
+        bool o1 = !_wcsicmp(p1, L"CONVERT TO"), o2 = !_wcsicmp(p2, L"EXPANSION");   // oryginaly przywrocone przez gre
+        bool m1 = !wcscmp(p1, T1()), m2 = !wcscmp(p2, T2());
+        if (o1 || o2 || !m1 || !m2) {
+            if (o1 || o2 || !(g_l1 == p1 && g_l2 == p2)) { g_l1 = p1; g_l2 = p2; }
+            if (o1 || o2 || !m1 || !m2) { Refresh(false); if (!loggedStr) { Log("[menu] napisy ustawione wedlug stanu (%s)", tzk::g_want ? "ON" : "OFF"); loggedStr = true; } }
+        } else { g_l1 = p1; g_l2 = p2; }
     }
-    if (!(g_l1 && g_l2)) { Log("[menu] nie znaleziono napisow 'CONVERT TO' / 'EXPANSION' po 60 s - napis bez zmian, klikniecie dziala"); return 0; }
-    Log("[menu] napisy znalezione, ustawiam wedlug stanu (%s)", tzk::g_want ? "ON" : "OFF");
-    Refresh(false);
     return 0;
 }
 } // namespace menu
@@ -252,17 +277,23 @@ static DWORD WINAPI Worker(LPVOID) {
     volatile int* pMax   = (volatile int*)(q + QOL_RVA_MAX);
     Log("qol.dll=%p, domyslnie z ini: bonus=%d min=%d max=%d", q, *pBonus, *pMin, *pMax);
 
-    int lastLvl = -1;
+    int lastLvl = -1; bool wasIn = false; DWORD since = 0, lastRead = 0;
     for (;;) {
         Sleep(500);
+        // Poziom postaci czytamy z tego watku tylko chwile po wejsciu do gry i potem co 60 s (GetUnitStat z obcego watku w trakcie BO/BC jest ryzykowne).
+        bool inG = false;
+        __try { inG = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1; } __except (EXCEPTION_EXECUTE_HANDLER) { inG = false; }
+        DWORD now = GetTickCount();
+        if (inG && !wasIn) { since = now; lastRead = 0; }
+        wasIn = inG;
+        if (!inG) continue;
+        if (now - since < 3000) continue;
+        if (lastRead && now - lastRead < 60000) continue;
+        lastRead = now;
         int lvl = 0;
-        __try {
-            if (*(DWORD*)((BYTE*)client + OFF_INGAME) == 1) {
-                void* me = getPlayer();
-                if (me) lvl = getStat(me, STAT_LEVEL, 0);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) { lvl = 0; }
-        if (lvl < 1 || lvl > 99) continue;
+        __try { void* me = getPlayer(); if (me) lvl = getStat(me, STAT_LEVEL, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { lvl = 0; }
+        if (lvl < 1 || lvl > 99) { lastRead = 0; continue; }
         if (lvl == lastLvl && *pBonus == 0 && *pMax == cap) continue;
         int target = lvl + offs; if (target > cap) target = cap;
         *pBonus = 0; *pMin = target; *pMax = cap;
@@ -310,7 +341,6 @@ static int   g_seconds = 10;
 static int   g_fontTitle = 1, g_fontName = 4;
 static int   g_colTitle = 11, g_colName = 0;   // 11 = fioletowy, 0 = bialy
 static int   g_yPercent = 16;
-static int   g_titleDx = 16;     // korekta poziomia tytulu (GetTextSize daje dla tej czcionki za duza szerokosc)
 static wchar_t g_title[64] = L"TERROR ZONE";
 
 // stan
@@ -478,9 +508,9 @@ static void Draw() {
         if (W < 320 || W > 8000 || H < 200 || H > 5000) return;
         int y = H * g_yPercent / 100;
 
-        DWORD old = g_setFont((DWORD)g_fontTitle);
+        DWORD old = g_setFont((DWORD)g_fontName);       // tytul tez czcionka nazwy strefy: ta sama szerokosc = ten sam srodek
         int w1 = TextWidth(g_title);
-        g_drawText(g_title, (W - w1) / 2 + g_titleDx, y, (DWORD)g_colTitle, 0);
+        g_drawText(g_title, (W - w1) / 2, y, (DWORD)g_colTitle, 0);
 
         g_setFont((DWORD)g_fontName);
         int maxw = W * 9 / 10;
@@ -554,7 +584,6 @@ static DWORD WINAPI Worker(LPVOID) {
     g_terrSeconds = GetPrivateProfileIntA("banner", "terrorized_seconds", 6, ini);
     g_terrY     = GetPrivateProfileIntA("banner", "terrorized_y_percent", 30, ini);
     { char tt[40]; GetPrivateProfileStringA("banner", "terrorized_text", "Terrorized", tt, sizeof tt, ini); int q = 0; for (; q < 39 && tt[q]; q++) g_terrText[q] = (wchar_t)(unsigned char)tt[q]; g_terrText[q] = 0; }
-    g_titleDx   = GetPrivateProfileIntA("banner", "title_dx", 16, ini);
     char t[64]; GetPrivateProfileStringA("banner", "title", "TERROR ZONE", t, sizeof t, ini);
     for (int i = 0; i < 63; i++) { g_title[i] = (wchar_t)(unsigned char)t[i]; if (!t[i]) break; }
     g_title[63] = 0;
