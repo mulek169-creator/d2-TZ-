@@ -67,22 +67,39 @@ static void SaveWant() {
 // Format: od 0x14F naglowek 'Woo!' (10 B), potem 3 x 96 B (Normal, Nightmare, Hell), kazdy 48 slow; Akt V = slowa 32..41, Eve of Destruction = slowo 40.
 // Ukonczony quest ma bity 0x0001 i 0x1000 (u postaci z Baalem w Hellu: 0x175D, bez Baala: 0).
 // Zwraca 1 = zabity, 0 = nie, -1 = nie udalo sie odczytac.
-static int BaalFromSave(const char* name) {
+static bool SaveDir(char* out, size_t cap) {
     char path[MAX_PATH * 2]; DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (!n) return -1;
-    char* sl = strrchr(path, '\\'); if (!sl) return -1; *sl = 0;
-    char file[MAX_PATH * 2]; _snprintf(file, sizeof(file) - 1, "%s\\Save\\%s.d2s", path, name); file[sizeof(file) - 1] = 0;
+    if (!n) return false;
+    char* sl = strrchr(path, '\\'); if (!sl) return false; *sl = 0;
+    _snprintf(out, cap - 1, "%s\\Save", path); out[cap - 1] = 0; return true;
+}
+static int BaalFromFile(const char* file, bool quiet) {
     HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) { Log("[hotkey] nie moge otworzyc zapisu postaci: %s", file); return -1; }
-    static BYTE buf[0x14F + 10 + 3 * 96 + 16]; DWORD rd = 0;
+    if (h == INVALID_HANDLE_VALUE) { if (!quiet) Log("[hotkey] nie moge otworzyc zapisu postaci: %s", file); return -1; }
+    BYTE buf[0x14F + 10 + 3 * 96 + 16]; DWORD rd = 0;
     BOOL ok = ReadFile(h, buf, sizeof(buf), &rd, NULL); CloseHandle(h);
-    if (!ok || rd < 0x14F + 10 + 3 * 96) { Log("[hotkey] zapis postaci za krotki (%lu B)", (unsigned long)rd); return -1; }
-    if (memcmp(buf + 0x14F, "Woo!", 4) != 0) { Log("[hotkey] zapis postaci: brak naglowka questow 'Woo!'"); return -1; }
+    if (!ok || rd < 0x14F + 10 + 3 * 96) { if (!quiet) Log("[hotkey] zapis postaci za krotki (%lu B)", (unsigned long)rd); return -1; }
+    if (memcmp(buf + 0x14F, "Woo!", 4) != 0) { if (!quiet) Log("[hotkey] zapis postaci: brak naglowka questow 'Woo!'"); return -1; }
     const BYTE* hell = buf + 0x14F + 10 + 2 * 96;
     unsigned w = hell[80] | (hell[81] << 8);
     int done = (w & 0x0001) && (w & 0x1000);
-    Log("[hotkey] zapis %s: quest Baal w Hellu = 0x%04X -> %s", file, w, done ? "zabity" : "niezabity");
+    if (!quiet) Log("[hotkey] zapis %s: quest Baal w Hellu = 0x%04X -> %s", file, w, done ? "zabity" : "niezabity");
     return done ? 1 : 0;
+}
+static int BaalFromSave(const char* name) {
+    char dir[MAX_PATH * 2]; if (!SaveDir(dir, sizeof(dir))) return -1;
+    char file[MAX_PATH * 2 + 40]; _snprintf(file, sizeof(file) - 1, "%s\\%s.d2s", dir, name); file[sizeof(file) - 1] = 0;
+    return BaalFromFile(file, false);
+}
+// Wstepne przypuszczenie przed wejsciem do gry (w menu): 1 jesli KTORAKOLWIEK postac w Save\ ma zabitego Baala w Hellu, 0 jesli zadna, -1 brak zapisow.
+static int ScanAllSaves() {
+    char dir[MAX_PATH * 2]; if (!SaveDir(dir, sizeof(dir))) return -1;
+    char pat[MAX_PATH * 2 + 8]; _snprintf(pat, sizeof(pat) - 1, "%s\\*.d2s", dir); pat[sizeof(pat) - 1] = 0;
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd); if (h == INVALID_HANDLE_VALUE) return -1;
+    int res = -1;
+    do { char f[MAX_PATH * 2 + 40]; _snprintf(f, sizeof(f) - 1, "%s\\%s", dir, fd.cFileName); f[sizeof(f) - 1] = 0;
+         int r = BaalFromFile(f, true); if (r == 1) { res = 1; break; } if (r == 0) res = 0; } while (FindNextFileA(h, &fd));
+    FindClose(h); return res;
 }
 static DWORD WINAPI Worker(LPVOID) {
     char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
@@ -100,29 +117,35 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
     g_q = q; g_ready = 1;
     Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
-    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0;
+    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0; int guess = -1, lastChar = -1; bool confirmed = false; DWORD lastScan = 0;
     for (;;) {
         Sleep(40);
         __try {
             volatile int* f = (volatile int*)(q + Q_ENABLE);
             bool inGame = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1;
             // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu: odczyt z pliku Save\<postac>.d2s (BaalFromSave), raz po wejsciu do gry.
-            if (inGame && !wasIn) { baalVal = -1; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; }
+            // Przed wejsciem do gry (w menu) przygotowujemy przypuszczenie z plikow zapisu; w chwili wejscia flaga od razu ma sensowna wartosc
+            // (qol.dll losuje strefy zaraz po wejsciu, wiec nie wolno czekac). Potem, jak tylko jest nazwa postaci, czytamy jej prawdziwy zapis.
+            if (!inGame && GetTickCount() - lastScan > 2000) { lastScan = GetTickCount(); guess = ScanAllSaves(); }
+            if (inGame && !wasIn) {
+                baalVal = (lastChar >= 0) ? lastChar : guess; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; confirmed = false; lastEff = -1;
+                Log("[hotkey] wejscie do gry: wstepnie Baal=%d (ostatnia postac=%d, zapisy=%d)", baalVal, lastChar, guess);
+            }
             wasIn = inGame;
-            if (inGame && baalVal < 0 && GetTickCount() - baalSince > 1500) {      // chwila po wejsciu, zeby postac byla wczytana
+            if (inGame && !confirmed) {
                 BYTE* pl = ((BYTE*(__stdcall*)(void))((BYTE*)client + 0x613C0))();
                 BYTE* pd = pl ? *(BYTE**)(pl + 0x14) : 0;                          // PlayerData: na poczatku nazwa postaci (char[16])
-                if (pd) {
+                if (pd && pd[0] >= 0x20) {
                     char nm[20] = {0}; memcpy(nm, pd, 16); nm[16] = 0;
-                    baalVal = BaalFromSave(nm);
-                    baalSince = GetTickCount();
-                    if (baalVal < 0 && ++baalFails >= 3) baalVal = 0;                 // 3 nieudane proby: zostaje zablokowane
+                    int r = BaalFromSave(nm);
+                    if (r >= 0) { baalVal = r; lastChar = r; confirmed = true; }
+                    else if (++baalFails >= 3) { baalVal = 0; confirmed = true; }     // 3 nieudane proby: zablokowane
                 }
             }
             bool baalOk = !inGame || baalVal == 1;
             int eff = (g_want && baalOk) ? 1 : 0;
-            if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, baalVal < 0 ? "brak odczytu" : (baalOk ? "tak" : "nie"), eff ? "ON" : "OFF"); lastEff = eff; }
-            if (inGame && baalVal < 0 && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez odczytu questa Baala (plik zapisu postaci)"); }
+            if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, confirmed ? (baalOk ? "tak" : "nie") : (baalOk ? "wstepnie tak" : "wstepnie nie"), eff ? "ON" : "OFF"); lastEff = eff; }
+            if (inGame && !confirmed && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez odczytu questa Baala (plik zapisu postaci)"); }
             if (*f != eff) { *f = eff; }                                       // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
             bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
             if (down && !wasDown && inGame) {
